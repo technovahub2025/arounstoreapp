@@ -37,8 +37,20 @@ class _CartPageState extends State<CartPage> {
       appBar: AppBar(title: const AppText('Your Cart')),
       body: Column(
         children: [
+          if (cart.errorMessage != null)
+            MaterialBanner(
+              content: AppText(cart.errorMessage!),
+              actions: [
+                TextButton(
+                  onPressed: cart.isLoading ? null : cart.retryLoad,
+                  child: const AppText('Retry'),
+                ),
+              ],
+            ),
           Expanded(
-            child: cart.items.isEmpty
+            child: cart.isLoading && cart.items.isEmpty
+                ? const Center(child: CircularProgressIndicator())
+                : cart.items.isEmpty
                 ? const Center(child: AppText('Cart is empty'))
                 : ListView.builder(
                     itemCount: cart.items.length,

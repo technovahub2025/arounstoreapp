@@ -443,7 +443,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
       setState(() => _showOrderConfirmation = true);
 
       if (widget.clearCartOnSuccess) {
-        _cart.clearCart();
+        await _cart.clearCart();
       }
 
       // The backend verification already creates the order. Refresh the

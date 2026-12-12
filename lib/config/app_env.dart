@@ -24,4 +24,9 @@ class AppEnv {
     'ORDERS_BASE_URL',
     defaultValue: 'https://aroun-shopping-website-5nnj.onrender.com/api/orders',
   );
+
+  static const String cartBaseUrl = String.fromEnvironment(
+    'CART_BASE_URL',
+    defaultValue: 'https://aroun-shopping-website-5nnj.onrender.com/api/cart',
+  );
 }

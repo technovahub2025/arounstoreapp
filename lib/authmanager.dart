@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:arunstore/service/push_notification_service.dart';
 import 'package:arunstore/service/order_history_service.dart';
+import 'package:arunstore/model/cartmanager.dart';
 import 'package:arunstore/model/model/rolechoose.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -70,6 +71,7 @@ class AuthManager with ChangeNotifier {
           token: _token,
         );
         OrderHistoryService.instance.clear();
+        CartManager.instance.setAuthToken(_token);
         
        
         // Save to storage
@@ -138,6 +140,7 @@ class AuthManager with ChangeNotifier {
           token: _token,
         );
         OrderHistoryService.instance.clear();
+        CartManager.instance.setAuthToken(_token);
         
         // Save to storage
         await _saveToStorage();
@@ -218,17 +221,20 @@ class AuthManager with ChangeNotifier {
   
   // Logout
   Future<void> logout() async {
-    await PushNotificationService.instance.unregister(_token);
-    if (kDebugMode) {
-    
-    }
-    
+    final token = _token;
+    // Clear user-owned state before waiting on push cleanup so the old cart
+    // cannot remain visible during a slow logout.
     _currentUser = null;
     _token = null;
     OrderHistoryService.instance.clear();
+    CartManager.instance.setAuthToken(null);
+    notifyListeners();
+
+    await PushNotificationService.instance.unregister(token);
+    if (kDebugMode) {
+    }
     
     await _clearStorage();
-    notifyListeners();
     
     if (kDebugMode) {
   
@@ -260,6 +266,7 @@ class AuthManager with ChangeNotifier {
             role: userData['role'] ?? 'user',
             token: _token,
           );
+          CartManager.instance.setAuthToken(_token);
           
           if (kDebugMode) {
         
