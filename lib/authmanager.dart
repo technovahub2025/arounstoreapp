@@ -1,340 +1,386 @@
+import 'dart:async';
 import 'dart:convert';
-import 'package:arunstore/service/push_notification_service.dart';
-import 'package:arunstore/service/order_history_service.dart';
+
 import 'package:arunstore/model/cartmanager.dart';
 import 'package:arunstore/model/model/rolechoose.dart';
+import 'package:arunstore/service/order_history_service.dart';
+import 'package:arunstore/service/push_notification_service.dart';
 import 'package:flutter/foundation.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
+
+enum _ProfileValidation { valid, invalid, unavailable }
 
 class AuthManager with ChangeNotifier {
   static final AuthManager _instance = AuthManager._internal();
-  
+
   factory AuthManager() => _instance;
-  
+
   AuthManager._internal();
-  
+
+  static const String baseUrl =
+      'https://aroun-shopping-website-5nnj.onrender.com/api/auth';
+  static const Duration _requestTimeout = Duration(seconds: 15);
+
   User? _currentUser;
   String? _token;
   bool _initialized = false;
- 
+  bool _sessionValidationUnavailable = false;
+  Future<void>? _logoutRequest;
+
   bool get isInitialized => _initialized;
   User? get currentUser => _currentUser;
   bool get isAdmin => _currentUser?.isAdmin ?? false;
   String? get token => _token;
+  bool get sessionValidationUnavailable => _sessionValidationUnavailable;
 
-  bool get isLoggedIn {
-    if (!_initialized) {
-      return false;
-    }
-    return _currentUser != null && _token != null && _token!.isNotEmpty;
-  }
-  
-  // Base URL for your API
-  static const String baseUrl = "https://aroun-shopping-website-5nnj.onrender.com/api/auth";
-  
-  // Login with API - UPDATED to handle your JSON response format
+  bool get isLoggedIn =>
+      _initialized && _currentUser != null && (_token?.isNotEmpty ?? false);
+
   Future<Map<String, dynamic>> login(String phone, String password) async {
     try {
-      final response = await http.post(
-        Uri.parse('$baseUrl/login'),
-        headers: {"Content-Type": "application/json"},
-        body: jsonEncode({
-          'phone': phone,
-          'password': password,
-        }),
-      );
-      
-     
-      
-      final data = jsonDecode(response.body);
-      
-      if (response.statusCode == 200) {
-        // EXTRACT TOKEN - Based on your JSON response format
-        // Your response has both 'token' and 'user.token'
-        _token = data['token'] ?? data['user']['token'];
-        
-        if (_token == null || _token!.isEmpty) {
-          return {
-            'success': false,
-            'message': 'No authentication token received',
-          };
-        }
-        
-        // Create user from response
-        final userData = data['user'];
-        _currentUser = User(
-          id: userData['id'] ?? userData['_id'] ?? '',
-          name: userData['name'] ?? '',
-          phone: userData['phone'] ?? '',
-          role: userData['role'] ?? 'user',
-          token: _token,
-        );
-        OrderHistoryService.instance.clear();
-        CartManager.instance.setAuthToken(_token);
-        
-       
-        // Save to storage
-        await _saveToStorage();
-        
-        // IMPORTANT: Notify listeners AFTER saving
-        notifyListeners();
-        
-        return {
-          'success': true,
-          'message': data['message'] ?? 'Login successful',
-          'user': _currentUser,
-          'token': _token, // Explicitly include token in response
-        };
-      } else {
-        return {
-          'success': false,
-          'message': data['message'] ?? 'Login failed. Status code: ${response.statusCode}',
-        };
+      final response = await http
+          .post(
+            Uri.parse('$baseUrl/login'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'phone': phone, 'password': password}),
+          )
+          .timeout(_requestTimeout);
+      final data = _decodeMap(response);
+
+      if (response.statusCode != 200) {
+        return _failure(_message(data, 'Login failed.'));
       }
-    } catch (e) {
-      
+
+      final userData = _nestedMap(data, 'user');
+      final token = _readToken(data, userData);
+      if (token == null) return _failure('No authentication token received.');
+
+      _token = token;
+      _sessionValidationUnavailable = false;
+      _currentUser = _userFromData(userData, token: token);
+      OrderHistoryService.instance.clear();
+      CartManager.instance.setAuthToken(token);
+      await _saveToStorage();
+      notifyListeners();
       return {
-        'success': false,
-        'message': 'Network error. Please check your connection.',
+        'success': true,
+        'message': _message(data, 'Login successful'),
+        'user': _currentUser,
+        'token': token,
       };
+    } on TimeoutException {
+      return _failure('Request timed out. Please try again.');
+    } on http.ClientException {
+      return _failure('Network error. Please check your connection.');
+    } catch (_) {
+      return _failure('Unexpected server response. Please try again.');
     }
   }
-  
-  // Register new user - UPDATED
-  Future<Map<String, dynamic>> register(String name, String phone, String password, String role) async {
+
+  Future<Map<String, dynamic>> register(
+    String name,
+    String phone,
+    String password,
+    String role, {
+    String? email,
+  }) async {
     try {
-      final response = await http.post(
-        Uri.parse('$baseUrl/register'),
-        headers: {"Content-Type": "application/json"},
-        body: jsonEncode({
-          'name': name,
-          'phone': phone,
-          'password': password,
-          'role': role,
-        }),
-      );
-      
-     
-      
-      final data = jsonDecode(response.body);
-      
-      if (response.statusCode == 201 || response.statusCode == 200) {
-        // EXTRACT TOKEN
-        _token = data['token'] ?? data['user']['token'];
-        
-        if (_token == null || _token!.isEmpty) {
-          return {
-            'success': false,
-            'message': 'No authentication token received',
-          };
-        }
-        
-        // Create user from response
-        final userData = data['user'];
-        _currentUser = User(
-          id: userData['id'] ?? userData['_id'] ?? '',
-          name: userData['name'] ?? '',
-          phone: userData['phone'] ?? '',
-          role: userData['role'] ?? role,
-          token: _token,
-        );
-        OrderHistoryService.instance.clear();
-        CartManager.instance.setAuthToken(_token);
-        
-        // Save to storage
-        await _saveToStorage();
-        notifyListeners();
-        
-        return {
-          'success': true,
-          'message': data['message'] ?? 'Registration successful',
-          'user': _currentUser,
-          'token': _token,
-        };
-      } else {
+      final body = <String, dynamic>{
+        'name': name,
+        'phone': phone,
+        'password': password,
+        'role': role,
+      };
+      if (email != null && email.trim().isNotEmpty) body['email'] = email.trim();
+
+      final response = await http
+          .post(
+            Uri.parse('$baseUrl/register'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode(body),
+          )
+          .timeout(_requestTimeout);
+      final data = _decodeMap(response);
+
+      if (response.statusCode != 201 && response.statusCode != 200) {
+        return _failure(_message(data, 'Registration failed.'));
+      }
+
+      final userData = _nestedMap(data, 'user');
+      final token = _readToken(data, userData);
+      if (token == null) {
         return {
           'success': false,
-          'message': data['message'] ?? 'Registration failed. Status code: ${response.statusCode}',
+          'registrationCompleted': true,
+          'message': 'Registration successful. Please sign in.',
         };
       }
-    } catch (e) {
-      if (kDebugMode) {
-       
-      }
+
+      _token = token;
+      _sessionValidationUnavailable = false;
+      _currentUser = _userFromData(
+        userData,
+        token: token,
+        fallbackName: name,
+        fallbackPhone: phone,
+        fallbackRole: role,
+      );
+      OrderHistoryService.instance.clear();
+      CartManager.instance.setAuthToken(token);
+      await _saveToStorage();
+      notifyListeners();
       return {
-        'success': false,
-        'message': 'Network error. Please check your connection.',
+        'success': true,
+        'message': _message(data, 'Registration successful'),
+        'user': _currentUser,
+        'token': token,
       };
+    } on TimeoutException {
+      return _failure('Request timed out. Please try again.');
+    } on http.ClientException {
+      return _failure('Network error. Please check your connection.');
+    } catch (_) {
+      return _failure('Unexpected server response. Please try again.');
     }
   }
-  
-  // Fetch user profile with token
+
   Future<void> fetchUserProfile() async {
-    if (_token == null || _token!.isEmpty) {
-      
-      return;
-    }
-    
-    try {
-      final response = await http.get(
-        Uri.parse('$baseUrl/profile'),
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": "Bearer $_token",
-        },
-      );
-      
-   
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        final userData = data['user'] ?? data;
-        
-        _currentUser = User(
-          id: userData['id'] ?? userData['_id'] ?? '',
-          name: userData['name'] ?? '',
-          phone: userData['phone'] ?? '',
-          role: userData['role'] ?? 'user',
-          token: _token,
-        );
-        
-        // Update storage with fresh data
-        await _saveToStorage();
-        notifyListeners();
-        
-        if (kDebugMode) {
-        
-        }
-      } else if (response.statusCode == 401) {
-        // Token expired or invalid
-        if (kDebugMode) {
-         
-        }
-        await logout();
-      }
-    } catch (e) {
-      if (kDebugMode) {
-      
-      }
+    final token = _token;
+    if (token == null || token.isEmpty) return;
+
+    final result = await _validateToken(token);
+    if (result.$1 == _ProfileValidation.valid && result.$2 != null) {
+      _currentUser = result.$2;
+      _sessionValidationUnavailable = false;
+      CartManager.instance.setAuthToken(token);
+      await _saveToStorage();
+      notifyListeners();
+    } else if (result.$1 == _ProfileValidation.invalid) {
+      await logout();
+    } else {
+      _sessionValidationUnavailable = true;
     }
   }
-  
-  // Logout
+
   Future<void> logout() async {
+    // Local state is cleared from the user's point of view immediately.
+    // Server and push cleanup are best effort and never block offline logout.
+    if (_logoutRequest != null) return;
+
     final token = _token;
-    // Clear user-owned state before waiting on push cleanup so the old cart
-    // cannot remain visible during a slow logout.
     _currentUser = null;
     _token = null;
+    _sessionValidationUnavailable = false;
     OrderHistoryService.instance.clear();
     CartManager.instance.setAuthToken(null);
     notifyListeners();
-
-    await PushNotificationService.instance.unregister(token);
-    if (kDebugMode) {
-    }
-    
     await _clearStorage();
-    
-    if (kDebugMode) {
-  
+
+    if (token != null && token.isNotEmpty) {
+      final request = _sendBackendLogout(token);
+      _logoutRequest = request;
+      unawaited(request.whenComplete(() {
+        if (identical(_logoutRequest, request)) _logoutRequest = null;
+      }));
     }
+    unawaited(PushNotificationService.instance.unregister(token));
   }
-  
-  // Initialize from storage
+
   Future<void> initialize() async {
-    if (_initialized) {
-     
-      return;
-    }
-    
+    if (_initialized) return;
+
     try {
-   
       final prefs = await SharedPreferences.getInstance();
-      final userJson = prefs.getString('user');
-      _token = prefs.getString('token');
-      
-   
-      
-      if (userJson != null && _token != null && _token!.isNotEmpty) {
-        try {
-          final userData = jsonDecode(userJson);
-          _currentUser = User(
-            id: userData['id'] ?? '',
-            name: userData['name'] ?? '',
-            phone: userData['phone'] ?? '',
-            role: userData['role'] ?? 'user',
-            token: _token,
-          );
-          CartManager.instance.setAuthToken(_token);
-          
-          if (kDebugMode) {
-        
-          }
-        } catch (e) {
-         
-          await _clearStorage();
-          _currentUser = null;
-          _token = null;
-        }
-      } else {
-        if (kDebugMode) {
-       }
+      final savedToken = prefs.getString('token') ?? prefs.getString('auth_token');
+      final userJson = prefs.getString('user') ?? _legacyUserJson(prefs);
+
+      CartManager.instance.clearLocalCart();
+      OrderHistoryService.instance.clear();
+
+      if (savedToken == null || savedToken.isEmpty || userJson == null) {
         _currentUser = null;
         _token = null;
+      } else {
+        final savedUser = _decodeJsonMap(userJson);
+        if (savedUser == null) {
+          _currentUser = null;
+          _token = null;
+          await _clearStorage();
+        } else {
+          _token = savedToken;
+          _currentUser = _userFromData(savedUser, token: savedToken);
+          final result = await _validateToken(savedToken);
+          if (result.$1 == _ProfileValidation.valid && result.$2 != null) {
+            _currentUser = result.$2;
+            CartManager.instance.setAuthToken(savedToken);
+          } else if (result.$1 == _ProfileValidation.invalid) {
+            _currentUser = null;
+            _token = null;
+            OrderHistoryService.instance.clear();
+            CartManager.instance.setAuthToken(null);
+            await _clearStorage();
+          } else {
+            // Keep the session on a temporary outage, but wait for validation
+            // before loading user-owned cart data.
+            _sessionValidationUnavailable = true;
+          }
+        }
       }
-    } catch (e) {
-      if (kDebugMode) {
-      
-      }
+    } catch (_) {
       _currentUser = null;
       _token = null;
+      CartManager.instance.setAuthToken(null);
     } finally {
       _initialized = true;
-  
       notifyListeners();
     }
   }
-  
-  // Save to storage
+
+  Future<(_ProfileValidation, User?)> _validateToken(String token) async {
+    try {
+      final response = await http
+          .get(
+            Uri.parse('$baseUrl/me'),
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer $token',
+            },
+          )
+          .timeout(_requestTimeout);
+      if (response.statusCode == 401 ||
+          response.statusCode == 403 ||
+          response.statusCode == 404) {
+        return (_ProfileValidation.invalid, null);
+      }
+      if (response.statusCode != 200) {
+        return (_ProfileValidation.unavailable, null);
+      }
+      final data = _decodeMap(response);
+      final userData = _nestedMap(data, 'user');
+      if (userData.isEmpty) return (_ProfileValidation.unavailable, null);
+      return (_ProfileValidation.valid, _userFromData(userData, token: token));
+    } on TimeoutException {
+      return (_ProfileValidation.unavailable, null);
+    } on http.ClientException {
+      return (_ProfileValidation.unavailable, null);
+    } catch (_) {
+      return (_ProfileValidation.unavailable, null);
+    }
+  }
+
+  Future<void> _sendBackendLogout(String token) async {
+    try {
+      await http
+          .post(
+            Uri.parse('$baseUrl/logout'),
+            headers: {'Authorization': 'Bearer $token'},
+          )
+          .timeout(_requestTimeout);
+    } catch (_) {
+      // Local logout is already complete if the server is unavailable.
+    }
+  }
+
+  User _userFromData(
+    Map<String, dynamic> data, {
+    required String token,
+    String fallbackName = '',
+    String fallbackPhone = '',
+    String fallbackRole = 'user',
+  }) {
+    return User(
+      id: '${data['id'] ?? data['_id'] ?? ''}',
+      name: '${data['name'] ?? data['firstName'] ?? fallbackName}',
+      phone: '${data['phone'] ?? fallbackPhone}',
+      role: '${data['role'] ?? fallbackRole}',
+      token: token,
+    );
+  }
+
+  Map<String, dynamic> _decodeMap(http.Response response) =>
+      _decodeJsonMap(response.body) ?? <String, dynamic>{};
+
+  Map<String, dynamic>? _decodeJsonMap(String value) {
+    try {
+      final decoded = jsonDecode(value);
+      return decoded is Map ? Map<String, dynamic>.from(decoded) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Map<String, dynamic> _nestedMap(Map<String, dynamic> data, String key) {
+    final value = data[key];
+    return value is Map
+        ? Map<String, dynamic>.from(value)
+        : <String, dynamic>{};
+  }
+
+  String? _readToken(Map<String, dynamic> data, Map<String, dynamic> user) {
+    final value = data['token'] ?? user['token'];
+    return value is String && value.isNotEmpty ? value : null;
+  }
+
+  String _message(Map<String, dynamic> data, String fallback) {
+    final message = data['message'];
+    return message is String && message.trim().isNotEmpty ? message : fallback;
+  }
+
+  Map<String, dynamic> _failure(String message) =>
+      {'success': false, 'message': message};
+
   Future<void> _saveToStorage() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      
       if (_currentUser != null) {
-        final userJson = {
-          'id': _currentUser!.id,
-          'name': _currentUser!.name,
-          'phone': _currentUser!.phone,
-          'role': _currentUser!.role,
-        };
-        await prefs.setString('user', jsonEncode(userJson));
-        
-       
+        await prefs.setString(
+          'user',
+          jsonEncode({
+            'id': _currentUser!.id,
+            'name': _currentUser!.name,
+            'phone': _currentUser!.phone,
+            'role': _currentUser!.role,
+          }),
+        );
       }
-      
-      if (_token != null && _token!.isNotEmpty) {
+      if (_token?.isNotEmpty ?? false) {
         await prefs.setString('token', _token!);
-     
+        // Keep the legacy key readable by older checkout/admin code while
+        // AuthManager remains the only active authentication owner.
+        await prefs.setString('auth_token', _token!);
       }
-      
-    } catch (e) {
-     
+    } catch (_) {
+      // Process-local authentication remains usable if persistence fails.
     }
   }
-  
-  // Clear storage
+
   Future<void> _clearStorage() async {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove('user');
       await prefs.remove('token');
- 
-    } catch (e) {
-  
+      await prefs.remove('auth_token');
+      await prefs.remove('user_id');
+      await prefs.remove('user_name');
+      await prefs.remove('user_phone');
+      await prefs.remove('user_role');
+    } catch (_) {
+      // In-memory state has already been cleared.
     }
   }
-  
- 
-  int min(int a, int b) => a < b ? a : b;
+
+  String? _legacyUserJson(SharedPreferences prefs) {
+    final id = prefs.getString('user_id');
+    final name = prefs.getString('user_name');
+    final phone = prefs.getString('user_phone');
+    final role = prefs.getString('user_role');
+    if ([id, name, phone, role].every((value) => value == null)) return null;
+    return jsonEncode({
+      'id': id ?? '',
+      'name': name ?? '',
+      'phone': phone ?? '',
+      'role': role ?? 'user',
+    });
+  }
 }

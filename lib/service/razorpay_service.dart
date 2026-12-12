@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:arunstore/config/app_env.dart';
 import 'package:arunstore/service/razorpay_http_client.dart';
@@ -95,6 +96,119 @@ class RazorpayPaymentVerification {
   }
 }
 
+class RazorpayPaymentStatus {
+  final String razorpayOrderId;
+  final String creationStatus;
+  final bool paymentVerified;
+  final String? paymentId;
+  final String? cartCleanupStatus;
+
+  const RazorpayPaymentStatus({
+    required this.razorpayOrderId,
+    required this.creationStatus,
+    required this.paymentVerified,
+    this.paymentId,
+    this.cartCleanupStatus,
+  });
+
+  factory RazorpayPaymentStatus.fromResponse(Map<String, dynamic> response) {
+    return RazorpayPaymentStatus(
+      razorpayOrderId: response['razorpayOrderId']?.toString() ?? '',
+      creationStatus: response['creationStatus']?.toString() ?? 'unknown',
+      paymentVerified: response['paymentVerified'] == true,
+      paymentId: response['paymentId']?.toString(),
+      cartCleanupStatus: response['cartCleanupStatus']?.toString(),
+    );
+  }
+}
+
+class RazorpayPaymentRecovery {
+  final bool recovered;
+  final String? orderId;
+  final String? paymentId;
+
+  const RazorpayPaymentRecovery({
+    required this.recovered,
+    this.orderId,
+    this.paymentId,
+  });
+
+  factory RazorpayPaymentRecovery.fromResponse(Map<String, dynamic> response) {
+    return RazorpayPaymentRecovery(
+      recovered: response['success'] == true && response['recovered'] == true,
+      orderId: response['orderId']?.toString(),
+      paymentId: _readPaymentId(response['payment']),
+    );
+  }
+
+  static String? _readPaymentId(dynamic value) => value is Map ? value['id']?.toString() : null;
+}
+
+class RazorpayPaymentAbandonment {
+  final String status;
+  final bool abandoned;
+  final bool recovered;
+  final String? orderId;
+  final String? paymentId;
+  final Map<String, dynamic> raw;
+
+  const RazorpayPaymentAbandonment({
+    required this.status,
+    required this.abandoned,
+    required this.recovered,
+    required this.raw,
+    this.orderId,
+    this.paymentId,
+  });
+
+  factory RazorpayPaymentAbandonment.fromResponse(Map<String, dynamic> response) {
+    final payment = response['payment'];
+    return RazorpayPaymentAbandonment(
+      status: response['status']?.toString() ?? 'unknown',
+      abandoned: response['abandoned'] == true,
+      recovered: response['recovered'] == true,
+      orderId: response['orderId']?.toString(),
+      paymentId: payment is Map ? payment['id']?.toString() : null,
+      raw: response,
+    );
+  }
+}
+
+class RazorpayApiException implements Exception {
+  final String message;
+  final int? statusCode;
+  final bool retryable;
+
+  const RazorpayApiException(this.message, {this.statusCode, this.retryable = false});
+
+  @override
+  String toString() => message;
+}
+
+class RazorpayCheckoutIdempotency {
+  String? _signature;
+  String? _key;
+
+  String keyFor(String checkoutSignature) {
+    if (_key == null || _signature != checkoutSignature) {
+      _signature = checkoutSignature;
+      _key = _newIdempotencyKey();
+    }
+    return _key!;
+  }
+
+  void reset() {
+    _signature = null;
+    _key = null;
+  }
+}
+
+String _newIdempotencyKey() {
+  final random = Random.secure();
+  final suffix = List.generate(16, (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+  return 'checkout_${DateTime.now().microsecondsSinceEpoch}_$suffix';
+}
+
 Map<String, dynamic> _extractOrderMap(Map<String, dynamic> response) {
   final order = response['order'];
   if (order is Map<String, dynamic>) return order;
@@ -178,6 +292,9 @@ class RazorpayService {
   static const String paymentBaseUrl = AppEnv.paymentBaseUrl;
   static const String defaultCreateOrderUrl = '$paymentBaseUrl/create-order';
   static const String defaultVerifyUrl = '$paymentBaseUrl/verify';
+  static const String defaultStatusUrl = '$paymentBaseUrl/status';
+  static const String defaultRecoveryUrl = '$paymentBaseUrl/recover';
+  static const String defaultAbandonUrl = '$paymentBaseUrl/abandon';
 
   static Map<String, String> _headers({String? authToken}) {
     final rawToken = authToken?.replaceFirst(RegExp(r'^Bearer\s+'), '') ?? '';
@@ -191,6 +308,7 @@ class RazorpayService {
 
   static Future<RazorpayOrderResult> createOrder({
     required String endpoint,
+    required String idempotencyKey,
     required int amount,
     required String currency,
     required List<Map<String, dynamic>> cartItems,
@@ -199,6 +317,7 @@ class RazorpayService {
     bool withCredentials = true,
   }) async {
     final payload = jsonEncode({
+      'idempotencyKey': idempotencyKey,
       'amount': amount,
       'currency': currency,
       'cartItems': cartItems,
@@ -213,7 +332,10 @@ class RazorpayService {
       try {
         final response = await client.post(
           Uri.parse(candidate),
-          headers: _headers(authToken: authToken),
+          headers: {
+            ..._headers(authToken: authToken),
+            'Idempotency-Key': idempotencyKey,
+          },
           body: payload,
         );
 
@@ -273,6 +395,89 @@ class RazorpayService {
     }
   }
 
+  static Future<RazorpayPaymentStatus> getPaymentStatus({
+    String endpoint = defaultStatusUrl,
+    required String razorpayOrderId,
+    String? authToken,
+    bool withCredentials = true,
+  }) async {
+    final client = createRazorpayHttpClient(withCredentials: withCredentials);
+    try {
+      final response = await client.get(
+        _orderEndpoint(endpoint, razorpayOrderId),
+        headers: _headers(authToken: authToken),
+      );
+      final decoded = _decodeJson(response);
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw _apiException(decoded, response.statusCode, 'Unable to retrieve payment status');
+      }
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('Invalid payment status response received from backend.');
+      }
+      return RazorpayPaymentStatus.fromResponse(decoded);
+    } finally {
+      client.close();
+    }
+  }
+
+  static Future<RazorpayPaymentRecovery> recoverPayment({
+    String endpoint = defaultRecoveryUrl,
+    required String razorpayOrderId,
+    String? authToken,
+    bool withCredentials = true,
+  }) async {
+    final client = createRazorpayHttpClient(withCredentials: withCredentials);
+    try {
+      final response = await client.post(
+        _orderEndpoint(endpoint, razorpayOrderId),
+        headers: _headers(authToken: authToken),
+      );
+      final decoded = _decodeJson(response);
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw _apiException(decoded, response.statusCode, 'Unable to recover payment');
+      }
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('Invalid payment recovery response received from backend.');
+      }
+      final result = RazorpayPaymentRecovery.fromResponse(decoded);
+      if (!result.recovered) {
+        throw const RazorpayApiException('Payment recovery was not confirmed.');
+      }
+      return result;
+    } finally {
+      client.close();
+    }
+  }
+
+  static Future<RazorpayPaymentAbandonment> abandonPayment({
+    String endpoint = defaultAbandonUrl,
+    required String razorpayOrderId,
+    String? authToken,
+    bool withCredentials = true,
+  }) async {
+    final client = createRazorpayHttpClient(withCredentials: withCredentials);
+    try {
+      final response = await client.post(
+        _orderEndpoint(endpoint, razorpayOrderId),
+        headers: _headers(authToken: authToken),
+      );
+      final decoded = _decodeJson(response);
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw _apiException(decoded, response.statusCode, 'Unable to abandon payment');
+      }
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('Invalid payment abandonment response received from backend.');
+      }
+      final result = RazorpayPaymentAbandonment.fromResponse(decoded);
+      if (result.status != 'abandoned' && result.status != 'captured') {
+        throw const RazorpayApiException('Payment status is pending or unknown.', retryable: true);
+      }
+      return result;
+    } finally {
+      client.close();
+    }
+  }
+
   static dynamic _decodeJson(http.Response response) {
     try {
       return jsonDecode(response.body);
@@ -292,6 +497,17 @@ class RazorpayService {
 
     return '$fallback ($statusCode)';
   }
+
+  static RazorpayApiException _apiException(dynamic decoded, int statusCode, String fallback) {
+    final message = _extractErrorMessage(decoded, statusCode, fallback);
+    final retryable = decoded is Map<String, dynamic>
+        ? decoded['retryable'] == true
+        : statusCode >= 500;
+    return RazorpayApiException(message, statusCode: statusCode, retryable: retryable);
+  }
+
+  static Uri _orderEndpoint(String endpoint, String orderId) =>
+      Uri.parse('${endpoint.replaceFirst(RegExp(r'/*$'), '')}/${Uri.encodeComponent(orderId)}');
 }
 
 List<String> _candidateCreateOrderEndpoints(String endpoint) {

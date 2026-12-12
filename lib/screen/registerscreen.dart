@@ -1,8 +1,8 @@
 import 'package:arunstore/theme/theme_colors.dart';
 import 'package:arunstore/l10n/app_localization.dart';
-import 'package:arunstore/model/authmodel.dart';
+import 'package:arunstore/authmanager.dart';
+import 'package:arunstore/screen/app_home.dart';
 import 'package:arunstore/screen/loginscreen.dart';
-import 'package:arunstore/service/authservice.dart';
 import 'package:flutter/material.dart';
 
 class RegisterScreen extends StatefulWidget {
@@ -24,6 +24,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
   bool _showPassword = false;
 
   void register() async {
+    if (_isLoading) return;
     if (!_formKey.currentState!.validate()) {
       return;
     }
@@ -33,16 +34,15 @@ class _RegisterScreenState extends State<RegisterScreen> {
     });
 
     try {
-      User user = User(
-        name: _nameController.text.trim(),
+      final response = await AuthManager().register(
+        _nameController.text.trim(),
+        _phoneController.text.trim(),
+        _passwordController.text,
+        'user',
         email: _emailController.text.trim(),
-        phone: _phoneController.text.trim(),
-        password: _passwordController.text,
       );
 
-      final response = await ApiService.register(user);
-
-      if (response.statusCode == 200 || response.statusCode == 201) {
+      if (response['success'] == true) {
         if (!mounted) return;
 
         ScaffoldMessenger.of(context).showSnackBar(
@@ -53,29 +53,43 @@ class _RegisterScreenState extends State<RegisterScreen> {
           ),
         );
 
+        Navigator.pushAndRemoveUntil(
+          context,
+          MaterialPageRoute(builder: (_) => const AppHomeScreen()),
+          (route) => false,
+        );
+      } else if (response['registrationCompleted'] == true) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: AppText(response['message']?.toString() ?? 'Registration successful.'),
+            backgroundColor: context.appSurface(Colors.green),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
         Navigator.pushReplacement(
           context,
-          MaterialPageRoute(
-            builder: (context) => const LoginScreen(),
-          ),
+          MaterialPageRoute(builder: (_) => const LoginScreen()),
         );
       } else {
         if (!mounted) return;
 
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: AppText('Registration failed! ${response.body}'),
+            content: AppText(
+              response['message']?.toString() ?? 'Registration failed.',
+            ),
             backgroundColor: context.appSurface(Colors.red),
             behavior: SnackBarBehavior.floating,
           ),
         );
       }
-    } catch (e) {
+    } catch (_) {
       if (!mounted) return;
 
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: AppText('Error: $e'),
+          content: const AppText('Unable to complete registration. Please try again.'),
           backgroundColor: context.appSurface(Colors.red),
           behavior: SnackBarBehavior.floating,
         ),

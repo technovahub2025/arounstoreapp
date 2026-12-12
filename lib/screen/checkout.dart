@@ -7,6 +7,7 @@ import 'package:arunstore/config/app_env.dart';
 import 'package:arunstore/model/cartmanager.dart';
 import 'package:arunstore/screen/widgets/checkout_widgets.dart';
 import 'package:arunstore/service/razorpay_service.dart';
+import 'package:arunstore/service/pending_payment_service.dart';
 import 'package:arunstore/service/order_history_service.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -42,6 +43,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   final _formKey = GlobalKey<FormState>();
   final _cart = CartManager.instance;
   final _razorpay = Razorpay();
+  final _checkoutIdempotency = RazorpayCheckoutIdempotency();
   final _money = NumberFormat.currency(locale: 'en_IN', symbol: 'INR ', decimalDigits: 0);
 
   final _fullNameController = TextEditingController();
@@ -64,6 +66,16 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   String? _preparedOrderSignature;
   String? _resolvedAuthToken;
   Timer? _debounce;
+  PendingRazorpayPayment? _pendingPayment;
+  bool _restoringPendingPayment = true;
+  bool _isRecoveringPayment = false;
+  String? _recoveryMessage;
+  String? _knownUserId;
+  String? _knownAuthToken;
+  int _authGeneration = 0;
+  bool _authLifecycleObserved = false;
+  bool _completionHandled = false;
+  bool _canAbandonPending = false;
 
   @override
   void initState() {
@@ -71,6 +83,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     _razorpay.on(Razorpay.EVENT_PAYMENT_SUCCESS, _handlePaymentSuccess);
     _razorpay.on(Razorpay.EVENT_PAYMENT_ERROR, _handlePaymentError);
     _razorpay.on(Razorpay.EVENT_EXTERNAL_WALLET, _handleExternalWallet);
+    AuthManager().addListener(_handleAuthChanged);
 
     for (final controller in _controllers) {
       controller.addListener(_schedulePreparation);
@@ -85,6 +98,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   void dispose() {
     _debounce?.cancel();
     _cart.removeListener(_schedulePreparation);
+    AuthManager().removeListener(_handleAuthChanged);
     for (final controller in _controllers) {
       controller.removeListener(_schedulePreparation);
       controller.dispose();
@@ -122,13 +136,20 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
       widget.razorpayKeyId.trim().isNotEmpty &&
       (_effectiveAuthToken?.isNotEmpty ?? false);
 
+  String? get _currentUserId {
+    final id = AuthManager().currentUser?.id.trim();
+    return id == null || id.isEmpty ? null : id;
+  }
+
   bool get _hasRazorpayKey => widget.razorpayKeyId.trim().isNotEmpty;
   bool get _hasAuthToken => _effectiveAuthToken?.isNotEmpty ?? false;
 
   bool get _canAttemptPayment => _hasPaymentPrerequisites && _hasRequiredCheckoutDetails;
 
   String? get _effectiveAuthToken =>
-      widget.authToken ?? _resolvedAuthToken ?? AuthManager().token;
+      _authLifecycleObserved
+          ? AuthManager().token
+          : (widget.authToken ?? _resolvedAuthToken ?? AuthManager().token);
 
   List<Map<String, dynamic>> get _cartItemsPayload => _cart.items
       .map(
@@ -173,9 +194,68 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
 
     setState(() {
       _resolvedAuthToken = token;
+      _knownAuthToken = AuthManager().token;
     });
 
+    await _restorePendingPayment();
     _schedulePreparation();
+  }
+
+  Future<void> _handleAuthChanged() async {
+    final auth = AuthManager();
+    final userId = _currentUserId;
+    final authToken = auth.token;
+    if (_authLifecycleObserved && userId == _knownUserId && authToken == _knownAuthToken) return;
+    _authLifecycleObserved = true;
+    _authGeneration++;
+    _knownUserId = userId;
+    _knownAuthToken = authToken;
+    if (!mounted) return;
+    setState(() {
+      _resolvedAuthToken = authToken;
+      _pendingPayment = null;
+      _recoveryMessage = null;
+      _canAbandonPending = false;
+      _restoringPendingPayment = true;
+      _isRecoveringPayment = false;
+      _isProcessing = false;
+      _isPreparingOrder = false;
+      _preparedOrder = null;
+      _preparedOrderSignature = null;
+      _verification = null;
+      _showOrderConfirmation = false;
+      _completionHandled = false;
+    });
+    await _restorePendingPayment();
+    _schedulePreparation();
+  }
+
+  Future<void> _restorePendingPayment() async {
+    final userId = _currentUserId;
+    final generation = _authGeneration;
+    _knownUserId = userId;
+    if (userId == null) {
+      if (mounted) setState(() => _restoringPendingPayment = false);
+      return;
+    }
+    try {
+      final pending = await PendingPaymentStorage.loadForUser(userId);
+      if (!mounted || !_isCurrentSession(generation, userId)) return;
+      setState(() {
+        _pendingPayment = pending;
+        _restoringPendingPayment = false;
+      });
+      if (pending != null) {
+        await _recoverPendingPayment();
+      }
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _restoringPendingPayment = false;
+        _recoveryMessage = 'Unable to restore the pending payment. Please try again.';
+      });
+      if (kDebugMode) print('Checkout: Pending payment restore failed: $error');
+    }
   }
 
   String? get _shippingStorageKey {
@@ -264,6 +344,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   }
 
   Future<void> _prepareOrderIfNeeded() async {
+    if (_restoringPendingPayment || _pendingPayment != null) return;
     if (!_readyToPrepare()) {
       if (kDebugMode) {
         print('Checkout: _readyToPrepare() returned false');
@@ -277,12 +358,16 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
         _preparedOrder = null;
         _preparedOrderSignature = null;
       });
+      _checkoutIdempotency.reset();
       return;
     }
 
     final signature = _signature();
+    final generation = _authGeneration;
+    final userId = _currentUserId;
     if (_preparedOrder != null && _preparedOrderSignature == signature) return;
     if (_isPreparingOrder) return;
+    final idempotencyKey = _checkoutIdempotency.keyFor(signature);
 
     setState(() {
       _isPreparingOrder = true;
@@ -297,6 +382,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
 
       final order = await RazorpayService.createOrder(
         endpoint: widget.createOrderUrl,
+        idempotencyKey: idempotencyKey,
         amount: (_total * 100).round(),
         currency: 'INR',
         cartItems: _cartItemsPayload,
@@ -304,7 +390,22 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
         authToken: token,
       );
 
+      if (!_isCurrentSession(generation, userId, token)) return;
+      if (userId == null) {
+        throw Exception('Unable to identify the authenticated customer.');
+      }
+      await PendingPaymentStorage.save(PendingRazorpayPayment(
+        userId: userId,
+        razorpayOrderId: order.orderId,
+        idempotencyKey: idempotencyKey,
+        checkoutFingerprint: signature,
+        amount: order.amount,
+        currency: order.currency,
+        createdAt: DateTime.now().toUtc(),
+      ));
+
       if (!mounted) return;
+      if (!_isCurrentSession(generation, userId, token)) return;
       setState(() {
         _preparedOrder = order;
         _preparedOrderSignature = signature;
@@ -317,7 +418,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
       if (!mounted) return;
       setState(() {
         _preparedOrder = null;
-        _preparedOrderSignature = null;
+        _preparedOrderSignature = signature;
         _isPreparingOrder = false;
         _errorMessage = 'We couldn’t prepare your payment. Please try again.';
       });
@@ -340,6 +441,11 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     final token = await _resolveAuthToken();
     if (token == null || token.isEmpty) {
       setState(() => _errorMessage = 'Not authenticated. Please log in again before paying.');
+      return;
+    }
+
+    if (_pendingPayment != null || _restoringPendingPayment) {
+      setState(() => _recoveryMessage = 'A previous payment still needs to be checked.');
       return;
     }
 
@@ -408,9 +514,26 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     if (!mounted) return;
 
     try {
+      final pending = _pendingPayment;
+      final userId = _currentUserId;
+      final token = await _resolveAuthToken();
+      final generation = _authGeneration;
+      if (pending == null || userId == null || pending.userId != userId ||
+          pending.razorpayOrderId != response.orderId || token == null || token.isEmpty) {
+        throw Exception('Payment does not match the pending checkout.');
+      }
+      final persistedPayment = pending.copyWith(
+        paymentVerified: false,
+        paymentId: response.paymentId,
+        signature: response.signature,
+      );
+      await PendingPaymentStorage.save(persistedPayment);
+      if (!_isCurrentSession(generation, userId, token)) return;
+      if (mounted) setState(() => _pendingPayment = persistedPayment);
+
       final verification = await RazorpayService.verifyPayment(
         endpoint: widget.verifyUrl,
-        authToken: await _resolveAuthToken(),
+        authToken: token,
         payload: {
           'razorpay_order_id': response.orderId,
           'razorpay_payment_id': response.paymentId,
@@ -424,6 +547,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
       );
 
       if (!mounted) return;
+      if (!_isCurrentSession(generation, userId, token)) return;
       setState(() {
         _verification = verification;
         _isProcessing = false;
@@ -433,34 +557,16 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
       });
 
       if (!verification.success) return;
-
-      try {
-        await _saveShippingDetails();
-      } catch (error) {
-        if (kDebugMode) print('Checkout: Could not save shipping details: $error');
-      }
-
-      setState(() => _showOrderConfirmation = true);
-
-      if (widget.clearCartOnSuccess) {
-        await _cart.clearCart();
-      }
-
-      // The backend verification already creates the order. Refresh the
-      // server-backed history instead of adding a duplicate local record.
-      await OrderHistoryService.instance.fetchOrders(
-        authToken: _effectiveAuthToken,
+      final confirmedPayment = persistedPayment.copyWith(paymentVerified: true);
+      await PendingPaymentStorage.save(confirmedPayment);
+      if (!_isCurrentSession(generation, userId, token)) return;
+      if (mounted) setState(() => _pendingPayment = confirmedPayment);
+      await _completeConfirmedPayment(
+        verification,
+        generation: generation,
+        userId: userId,
+        token: token,
       );
-
-      widget.onSuccess?.call(verification);
-
-      if (widget.successRedirectTo.isNotEmpty && mounted) {
-        Navigator.of(context).pushReplacementNamed(widget.successRedirectTo);
-      } else if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: AppText('Order placed successfully.')),
-        );
-      }
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -468,6 +574,173 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
         _errorMessage = 'We couldn’t confirm your payment. If money was deducted, please contact us before trying again.';
       });
     }
+  }
+
+  Future<void> _recoverPendingPayment() async {
+    final pending = _pendingPayment;
+    final token = await _resolveAuthToken();
+    final userId = _currentUserId;
+    final generation = _authGeneration;
+    if (pending == null || token == null || token.isEmpty || _isRecoveringPayment) return;
+    if (!mounted) return;
+    setState(() {
+      _isRecoveringPayment = true;
+      _recoveryMessage = 'Checking your previous payment...';
+    });
+    try {
+      final status = await RazorpayService.getPaymentStatus(
+        razorpayOrderId: pending.razorpayOrderId,
+        authToken: token,
+      );
+      if (!_isCurrentSession(generation, userId, token)) return;
+      if (status.creationStatus == 'failed' || status.creationStatus == 'expired') {
+        throw const RazorpayApiException('This payment attempt has expired or failed.');
+      }
+      final recovery = await RazorpayService.recoverPayment(
+        razorpayOrderId: pending.razorpayOrderId,
+        authToken: token,
+      );
+      if (!_isCurrentSession(generation, userId, token)) return;
+      if (!recovery.recovered) throw const RazorpayApiException('Payment is not confirmed yet.', retryable: true);
+      await _completeConfirmedPayment(
+        null,
+        generation: generation,
+        userId: userId,
+        token: token,
+      );
+    } on RazorpayApiException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _recoveryMessage = error.retryable
+            ? 'Your payment is still being checked. You can try recovery again.'
+            : error.message;
+        _canAbandonPending = _isConfirmedNoCapturedPayment(error);
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _recoveryMessage = 'Network error while checking payment. Your payment is still protected.');
+      if (kDebugMode) print('Checkout: Pending payment recovery failed: $error');
+    } finally {
+      if (mounted) setState(() => _isRecoveringPayment = false);
+    }
+  }
+
+  Future<void> _abandonPendingPayment() async {
+    if (_isRecoveringPayment) return;
+    final pending = _pendingPayment;
+    final userId = _currentUserId;
+    final generation = _authGeneration;
+    if (pending == null || userId == null || !_canAbandonPending) return;
+    setState(() {
+      _isRecoveringPayment = true;
+      _recoveryMessage = 'Checking with the payment server...';
+    });
+    try {
+      final token = await _resolveAuthToken();
+      if (token == null || token.isEmpty) {
+        throw const RazorpayApiException('You are no longer signed in.', retryable: false);
+      }
+      final result = await RazorpayService.abandonPayment(
+        razorpayOrderId: pending.razorpayOrderId,
+        authToken: token,
+      );
+      if (!_isCurrentSession(generation, userId, token)) return;
+      if (result.status == 'captured' && result.recovered) {
+        final verification = RazorpayPaymentVerification(
+          success: true,
+          message: 'Payment recovered successfully.',
+          raw: result.raw,
+        );
+        await _completeConfirmedPayment(
+          verification,
+          generation: generation,
+          userId: userId,
+          token: token,
+        );
+        return;
+      }
+      if (result.status == 'abandoned' && result.abandoned) {
+        await PendingPaymentStorage.clearForUser(userId);
+        _checkoutIdempotency.reset();
+        if (!mounted || !_isCurrentSession(generation, userId, token)) return;
+        setState(() {
+          _pendingPayment = null;
+          _preparedOrder = null;
+          _preparedOrderSignature = null;
+          _canAbandonPending = false;
+          _recoveryMessage = 'The failed payment was safely abandoned. You can start a new checkout.';
+        });
+        _schedulePreparation();
+        return;
+      }
+      throw const RazorpayApiException('Payment status is pending or unknown.', retryable: true);
+    } on RazorpayApiException catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _canAbandonPending = true;
+        _recoveryMessage = error.retryable
+            ? 'Payment status is still uncertain. Your payment remains protected; try again.'
+            : error.message;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _canAbandonPending = true;
+        _recoveryMessage = 'Network error while checking payment. Your payment is still protected; try again.';
+      });
+      if (kDebugMode) print('Checkout: Pending payment abandonment request failed: $error');
+    } finally {
+      if (mounted) setState(() => _isRecoveringPayment = false);
+    }
+  }
+
+  Future<void> _completeConfirmedPayment(
+    RazorpayPaymentVerification? verification, {
+    required int generation,
+    required String? userId,
+    required String token,
+  }) async {
+    if (_completionHandled) return;
+    if (!_isCurrentSession(generation, userId, token) || userId == null ||
+        (_pendingPayment != null && _pendingPayment!.userId != userId)) return;
+    _completionHandled = true;
+    await PendingPaymentStorage.clearForUser(userId);
+    if (!mounted) return;
+    setState(() {
+      _pendingPayment = null;
+      _recoveryMessage = null;
+      _canAbandonPending = false;
+      _showOrderConfirmation = true;
+      _isProcessing = false;
+    });
+    try {
+      await _saveShippingDetails();
+    } catch (error) {
+      if (kDebugMode) print('Checkout: Could not save shipping details: $error');
+    }
+    if (!_isCurrentSession(generation, userId, token)) return;
+    await _cart.loadFromBackend();
+    if (!_isCurrentSession(generation, userId, token)) return;
+    await OrderHistoryService.instance.fetchOrders(authToken: token);
+    if (verification != null) widget.onSuccess?.call(verification);
+    if (widget.successRedirectTo.isNotEmpty && mounted) {
+      Navigator.of(context).pushReplacementNamed(widget.successRedirectTo);
+    } else if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: AppText('Order placed successfully.')),
+      );
+    }
+  }
+
+  bool _isCurrentSession(int generation, String? userId, [String? token]) {
+    if (!mounted || generation != _authGeneration || userId != _currentUserId) return false;
+    if (token != null && token != _effectiveAuthToken) return false;
+    return true;
+  }
+
+  bool _isConfirmedNoCapturedPayment(RazorpayApiException error) {
+    return error.statusCode == 409 &&
+        error.message.toLowerCase().contains('no captured payment');
   }
 
   void _handlePaymentError(PaymentFailureResponse response) {
@@ -553,6 +826,10 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                             textColor: const Color(0xFF166534),
                             borderColor: const Color(0xFF86EFAC),
                           ),
+                        ],
+                        if (_pendingPayment != null || _isRecoveringPayment || _recoveryMessage != null) ...[
+                          const SizedBox(height: 16),
+                          _pendingPaymentNotice(),
                         ],
                         const SizedBox(height: 16),
                         LayoutBuilder(
@@ -648,14 +925,49 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     );
   }
 
+  Widget _pendingPaymentNotice() {
+    final message = _isRecoveringPayment
+        ? 'Checking your previous payment...'
+        : (_recoveryMessage ?? 'A previous payment still needs confirmation.');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.end,
+      children: [
+        CheckoutNoticeBanner(
+          message: message,
+          color: const Color(0xFFFFF7ED),
+          textColor: const Color(0xFF9A3412),
+          borderColor: const Color(0xFFFDBA74),
+        ),
+        if (!_isRecoveringPayment)
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton(
+                onPressed: _recoverPendingPayment,
+                child: const AppText('Check payment'),
+              ),
+              if (_canAbandonPending)
+                TextButton(
+                  onPressed: _abandonPendingPayment,
+                  child: const AppText('Abandon failed payment'),
+                ),
+            ],
+          ),
+      ],
+    );
+  }
+
   Widget _paymentButton() => SizedBox(
         width: double.infinity,
         child: ElevatedButton(
-          onPressed: (_isProcessing || _isPreparingOrder || !_canAttemptPayment)
+          onPressed: (_isProcessing || _isPreparingOrder || _isRecoveringPayment ||
+                  _restoringPendingPayment || _pendingPayment != null || !_canAttemptPayment)
               ? null
               : _startPayment,
           child: AppText(_isProcessing
               ? 'Processing payment...'
+              : (_isRecoveringPayment || _restoringPendingPayment || _pendingPayment != null)
+                  ? 'Recover previous payment'
               : _isPreparingOrder
                   ? 'Preparing payment...'
                   : !_hasAuthToken

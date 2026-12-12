@@ -63,7 +63,7 @@ class _SplashScreenState extends State<SplashScreen> {
       print('SplashScreen: Final check - isLoggedIn = ${authManager.isLoggedIn}');
     }
     
-    if (await authManager.isLoggedIn) {
+    if (authManager.isLoggedIn) {
       if (kDebugMode) print('SplashScreen: User is logged in, opening the responsive app home');
       Navigator.pushReplacement(
         context,
