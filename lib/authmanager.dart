@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:arunstore/service/push_notification_service.dart';
+import 'package:arunstore/service/order_history_service.dart';
 import 'package:arunstore/model/model/rolechoose.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -68,6 +69,7 @@ class AuthManager with ChangeNotifier {
           role: userData['role'] ?? 'user',
           token: _token,
         );
+        OrderHistoryService.instance.clear();
         
        
         // Save to storage
@@ -135,6 +137,7 @@ class AuthManager with ChangeNotifier {
           role: userData['role'] ?? role,
           token: _token,
         );
+        OrderHistoryService.instance.clear();
         
         // Save to storage
         await _saveToStorage();
@@ -222,6 +225,7 @@ class AuthManager with ChangeNotifier {
     
     _currentUser = null;
     _token = null;
+    OrderHistoryService.instance.clear();
     
     await _clearStorage();
     notifyListeners();

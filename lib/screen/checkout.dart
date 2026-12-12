@@ -5,10 +5,9 @@ import 'dart:convert';
 import 'package:arunstore/authmanager.dart';
 import 'package:arunstore/config/app_env.dart';
 import 'package:arunstore/model/cartmanager.dart';
-import 'package:arunstore/model/cartmodel.dart';
 import 'package:arunstore/screen/widgets/checkout_widgets.dart';
-import 'package:arunstore/service/order_history_service.dart';
 import 'package:arunstore/service/razorpay_service.dart';
+import 'package:arunstore/service/order_history_service.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
@@ -441,27 +440,17 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
         if (kDebugMode) print('Checkout: Could not save shipping details: $error');
       }
 
-      OrderHistoryService.instance.addOrder(
-        CompletedOrder(
-          orderId: response.orderId ?? response.paymentId ?? '',
-          paymentId: response.paymentId ?? '',
-          signature: response.signature,
-          customerName: _fullNameController.text.trim(),
-          items: _cart.items
-              .map((item) => CartItem(product: item.product, quantity: item.quantity))
-              .toList(),
-          subtotal: _subtotal,
-          shipping: _shipping,
-          total: _total,
-          createdAt: DateTime.now(),
-        ),
-      );
-
       setState(() => _showOrderConfirmation = true);
 
       if (widget.clearCartOnSuccess) {
         _cart.clearCart();
       }
+
+      // The backend verification already creates the order. Refresh the
+      // server-backed history instead of adding a duplicate local record.
+      await OrderHistoryService.instance.fetchOrders(
+        authToken: _effectiveAuthToken,
+      );
 
       widget.onSuccess?.call(verification);
 
@@ -487,14 +476,6 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     }
     if (!mounted) return;
     final wasCanceled = response.code == 2;
-    OrderHistoryService.instance.addCanceledPayment(
-      items: _cart.items.map((item) => CartItem(product: item.product, quantity: item.quantity)).toList(),
-      subtotal: _subtotal,
-      shipping: _shipping,
-      total: _total,
-      customerName: _fullNameController.text.trim(),
-      status: wasCanceled ? 'Canceled' : 'Failed',
-    );
     setState(() {
       _isProcessing = false;
       _errorMessage = wasCanceled ? 'Payment canceled.' : 'Payment failed. Please try again.';

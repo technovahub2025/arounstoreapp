@@ -6,7 +6,7 @@ import 'package:http/http.dart' as http;
 class OrderApiService {
   const OrderApiService._();
 
-  static Future<void> cancelOrder({
+  static Future<Map<String, dynamic>?> cancelOrder({
     required String orderId,
     required String reason,
     required String authToken,
@@ -34,6 +34,13 @@ class OrderApiService {
         if (response.body.trim().isNotEmpty) message = response.body;
       }
       throw Exception(message);
+    }
+
+    try {
+      final decoded = jsonDecode(response.body);
+      return decoded is Map ? Map<String, dynamic>.from(decoded) : null;
+    } catch (_) {
+      return null;
     }
   }
 }
