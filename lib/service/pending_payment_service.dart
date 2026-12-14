@@ -95,7 +95,7 @@ class PendingPaymentStorage {
 
   static Future<void> save(PendingRazorpayPayment payment) async {
     final userId = payment.userId.trim();
-    if (userId.isEmpty) throw const StateError('Cannot persist payment without a user ID.');
+    if (userId.isEmpty) throw StateError('Cannot persist payment without a user ID.');
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_keyFor(userId), jsonEncode(payment.toJson()));
   }
