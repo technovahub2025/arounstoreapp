@@ -1,21 +1,21 @@
 {
   "project_info": {
-    "project_number": "207310636692",
-    "project_id": "arounstore-2b00e",
-    "storage_bucket": "arounstore-2b00e.firebasestorage.app"
+    "project_number": "1006770603481",
+    "project_id": "arounstoreapp",
+    "storage_bucket": "arounstoreapp.firebasestorage.app"
   },
   "client": [
     {
       "client_info": {
-        "mobilesdk_app_id": "1:207310636692:android:ad6d08cb57233779a45681",
+        "mobilesdk_app_id": "1:1006770603481:android:6ad0c145636c0ba8b345c8",
         "android_client_info": {
-          "package_name": "com.example.arounstore"
+          "package_name": "com.arounstores.shopping"
         }
       },
       "oauth_client": [],
       "api_key": [
         {
-          "current_key": "AIzaSyCwmk-PnMwOnWZfaAIhfrM_Ws62vjFn6LU"
+          "current_key": "AIzaSyBCg3JtLAMdMY0isgvdQKlcUy8WpMNyzyo"
         }
       ],
       "services": {
@@ -26,7 +26,7 @@
     },
     {
       "client_info": {
-        "mobilesdk_app_id": "1:207310636692:android:7d7ea676f7efb88da45681",
+        "mobilesdk_app_id": "1:1006770603481:android:f439cec9181a5109b345c8",
         "android_client_info": {
           "package_name": "com.example.arunstore"
         }
@@ -34,7 +34,7 @@
       "oauth_client": [],
       "api_key": [
         {
-          "current_key": "AIzaSyCwmk-PnMwOnWZfaAIhfrM_Ws62vjFn6LU"
+          "current_key": "AIzaSyBCg3JtLAMdMY0isgvdQKlcUy8WpMNyzyo"
         }
       ],
       "services": {
